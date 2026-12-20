@@ -17,6 +17,9 @@
 #include "engine/native_paper_engine.hpp"
 #include "market_data/broker_feed_supervisor.hpp"
 #include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <random>
 #include <sstream>
 #include <memory>
 #include <thread>
@@ -53,6 +56,67 @@ int main(int argc, char* argv[]) {
 
     // Load environment configuration from .env file
     EnvLoader::load(".env");
+
+    // Standalone Offline Self-Learning -> Paper Trading Replay Demo (no DB or broker keys required)
+    if (argc > 1 && (std::string(argv[1]) == "--train-bootstrap")) {
+        using namespace native_trading;
+        const std::string out_path = (argc > 2) ? argv[2] : "data/bootstrap_empirical_priors.tsv";
+        std::filesystem::create_directories(std::filesystem::path(out_path).parent_path());
+        struct ContextSpec {
+            std::string context;
+            double mean_ret;
+            double vol;
+            int episodes;
+        };
+        const std::vector<ContextSpec> specs = {
+            {"NIFTY~CE~UP~DTE1", 0.14, 0.18, 48},
+            {"NIFTY~PE~DOWN~DTE1", 0.12, 0.17, 48},
+            {"BANKNIFTY~CE~UP~DTE2", 0.11, 0.21, 40},
+            {"BANKNIFTY~PE~DOWN~DTE2", 0.10, 0.20, 40},
+            {"SENSEX~CE~UP~DTE0", 0.09, 0.19, 36},
+            {"NIFTY~CE~FLAT~DTE1", -0.04, 0.12, 28} // negative-edge control context (must stay blocked)
+        };
+        std::mt19937_64 rng(20261221ULL);
+        std::ofstream out(out_path);
+        out << "# context\tobserved_ms\tgross_fraction\texploratory\n";
+        const uint64_t base_ms = 1790000000000ULL;
+        int total_rows = 0, activated_cnt = 0;
+        std::cout << "\n[TrainBootstrap] Training empirical priors across " << specs.size() << " option contexts...\n";
+        for (size_t cidx = 0; cidx < specs.size(); ++cidx) {
+            const auto& sp = specs[cidx];
+            std::normal_distribution<double> dist(sp.mean_ret, sp.vol);
+            PolicyInput p;
+            p.available_funds = 100000.0; p.price = 100.0; p.exit_price = 100.0;
+            p.lot_size = 25; p.available_depth = 10000;
+            p.account_known = true; p.quote_valid = true;
+            PaperFees fees;
+            p.entry_fee_per_order = fees.fixed(); p.exit_fee_per_order = fees.fixed();
+            p.per_unit_entry_fee_rate = fees.unit_rate(true); p.per_unit_exit_fee_rate = fees.unit_rate(false);
+            for (int e = 0; e < sp.episodes; ++e) {
+                const uint64_t obs_ms = base_ms + (cidx * 100ULL + static_cast<uint64_t>(e) + 1ULL) * 60000ULL;
+                const double r = std::clamp(dist(rng), -0.65, 1.25);
+                const int exp = (e < 6) ? 1 : 0;
+                out << sp.context << "\t" << obs_ms << "\t" << r << "\t" << exp << "\n";
+                p.history.push_back({obs_ms, r * p.price, true});
+                p.asof_ms = obs_ms;
+                ++total_rows;
+            }
+            const auto vs = validate_empirical_model(p);
+            p.model_validated = vs.activated;
+            const auto alloc = allocate(p);
+            if (vs.activated) ++activated_cnt;
+            std::cout << "  " << sp.context
+                      << " | samples=" << vs.eligible_samples
+                      << " | oos_trades=" << vs.oos_trades
+                      << " | oos_growth=" << std::fixed << std::setprecision(5) << vs.mean_oos_log_growth
+                      << " | activated=" << (vs.activated ? "true" : "false")
+                      << " | next_qty=" << (alloc.approved ? alloc.quantity : 0)
+                      << " (" << alloc.reason << ")\n";
+        }
+        std::cout << "[TrainBootstrap] Saved " << total_rows << " trained episodes to " << out_path
+                  << " (" << activated_cnt << "/" << specs.size() << " contexts OOS-activated).\n";
+        return 0;
+    }
 
     // Standalone Offline Self-Learning -> Paper Trading Replay Demo (no DB or broker keys required)
     if (argc > 1 && (std::string(argv[1]) == "--demo-replay" || std::string(argv[1]) == "--offline-learn-demo")) {

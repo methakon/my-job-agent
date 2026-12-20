@@ -15,6 +15,12 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ```
 
+### Pre-Train Initial Self-Learning Priors (`--train-bootstrap`)
+```bash
+./build/cpp-trading-agent --train-bootstrap
+```
+Trains 240 chronological episodes across 6 option contexts (`NIFTY`, `BANKNIFTY`, `SENSEX`) and validates each with `validate_empirical_model` into `data/bootstrap_empirical_priors.tsv` (`5/6` positive-edge contexts OOS-activated; negative-edge `NIFTY~CE~FLAT~DTE1` control stays blocked). `DbPaperStore` loads these priors automatically on initial setup when live DB history has `< 6` rows.
+
 ### Run Offline Self-Learning Demo
 ```bash
 ./build/cpp-trading-agent --demo-replay

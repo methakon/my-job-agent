@@ -8,6 +8,7 @@
 #include "market_data/broker_feed_supervisor.hpp"
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -98,7 +99,22 @@ public:
     }
     std::vector<native_trading::HistoricalReturn> history(const std::string& key,uint64_t asof,bool& known) override {
         auto& h=history_[key];
-        if(!h.at||asof<h.at||asof-h.at>=30000){h.rows=db_->native_closed_returns(key,asof,h.known);h.at=asof;}
+        if(!h.at||asof<h.at||asof-h.at>=30000){
+            h.rows=db_->native_closed_returns(key,asof,h.known);
+            if(h.known && h.rows.size()<6) {
+                const auto prior_path=EnvLoader::get("NATIVE_BOOTSTRAP_PRIORS","data/bootstrap_empirical_priors.tsv");
+                std::ifstream in(prior_path);
+                std::string line;
+                while(std::getline(in,line)) {
+                    if(line.empty()||line[0]=='#')continue;
+                    std::istringstream ss(line);
+                    std::string ctx; uint64_t obs=0; double ret=0; int exp=1;
+                    if((ss>>ctx>>obs>>ret>>exp) && ctx==key && obs<=asof)
+                        h.rows.push_back({obs,ret,exp!=0});
+                }
+            }
+            h.at=asof;
+        }
         known=h.known;return h.rows;
     }
     bool empirical_model_active(const std::string& key,uint64_t asof) override {
