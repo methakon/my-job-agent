@@ -49,6 +49,7 @@ public:
     void stop();
     bool is_running() const { return running_.load(); }
     SupervisorStatus get_status() const;
+    void set_upstox_symbols(std::vector<std::string> symbols);
 
     PaperTradingState get_paper_trading_state() const;
     bool is_paper_trading_active() const;
@@ -77,6 +78,10 @@ private:
     std::shared_ptr<RoadmapDbClient> db_client_;
     OptionTickReceiver& receiver_;
     std::vector<std::string> default_symbols_;
+    mutable std::mutex symbols_mutex_;
+    std::atomic<uint64_t> symbols_revision_{0};
+    uint64_t connected_symbols_revision_{0};
+    std::atomic<bool> feed_connected_{false};
 
     std::unique_ptr<IBrokerWebSocketClient> active_client_;
     std::string active_provider_name_;

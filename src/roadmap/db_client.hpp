@@ -25,6 +25,15 @@ namespace hermes {
     struct PositionExitEvaluation;
 }
 
+namespace native_trading {
+    struct PaperAccount;
+    struct PaperPosition;
+    struct HistoricalReturn;
+    struct PaperEntry;
+    struct SettlementAssessment;
+    struct OptionObservation;
+}
+
 struct ChecklistItem {
     int id;
     int item_order;
@@ -476,6 +485,16 @@ public:
     std::map<std::string, std::string> fetch_admin_visitor_detail(const std::string& visitor_id);
     std::vector<std::map<std::string, std::string>> fetch_admin_visitor_page_history(const std::string& visitor_id, int limit = 50);
     std::vector<std::map<std::string, std::string>> fetch_admin_visitor_sessions(const std::string& visitor_id, int limit = 20);
+
+    // Native Adaptive Paper Trading & Option Observation Store
+    native_trading::PaperAccount native_paper_account();
+    std::vector<native_trading::PaperPosition> native_open_positions(bool& known);
+    std::vector<native_trading::HistoricalReturn> native_closed_returns(const std::string& context, uint64_t asof, bool& known);
+    bool native_open_long_option(const native_trading::PaperEntry& e, std::string& reason);
+    bool native_close_long_option(const std::string& id, double bid, uint64_t source, uint64_t asof, double exit_cost, std::string& reason);
+    std::vector<native_trading::PaperPosition> native_settlement_candidates(uint64_t asof_ms, bool& known);
+    bool native_settle_long_option(const native_trading::PaperPosition& p, const native_trading::SettlementAssessment& a, uint64_t asof_ms, std::string& reason);
+    bool save_native_option_observation(const native_trading::OptionObservation& observation, std::string& reason);
 
 private:
     std::shared_ptr<MySQLConnectionPool> pool_;        // Remote Server pool for common data & tokens

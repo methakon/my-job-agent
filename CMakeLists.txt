@@ -77,3 +77,21 @@ add_test(NAME Roadmap_Auth_TestSuite COMMAND auth_tests)
 # results diffed. Driven by tests/run_dispatcher_differential.sh.
 add_executable(differential_harness tests/differential_harness.cpp $<TARGET_OBJECTS:engine_objs>)
 target_link_libraries(differential_harness PRIVATE pthread mysqlclient curl ssl crypto)
+
+# Native adaptive policy & paper engine regression tests (DB-free, network-free).
+add_executable(adaptive_policy_tests tests/adaptive_policy_tests.cpp src/engine/adaptive_policy.cpp src/engine/position_path.cpp)
+target_include_directories(adaptive_policy_tests PRIVATE src include)
+add_test(NAME Native_Adaptive_Policy COMMAND adaptive_policy_tests)
+
+add_executable(native_paper_engine_tests
+    tests/native_paper_engine_tests.cpp
+    src/engine/native_paper_engine.cpp
+    src/engine/adaptive_policy.cpp
+    src/engine/position_path.cpp
+    src/engine/decision_context.cpp
+    src/engine/paper_order.cpp
+    src/market_data/contract_catalog.cpp)
+target_include_directories(native_paper_engine_tests PRIVATE src include)
+add_test(NAME Native_Paper_Engine COMMAND native_paper_engine_tests)
+
+add_test(NAME Native_Demo_Replay COMMAND cpp-trading-agent --demo-replay)

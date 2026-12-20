@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <chrono>
 #include <cstring>
+#include <cmath>
 #include "engine/tick_receiver.hpp"
 
 class UpstoxDecoder {
@@ -80,12 +81,15 @@ private:
             instrument_key.find("NCD_FO") == std::string::npos) {
             CanonicalOptionTick tick;
             tick.provenance = "UPSTOX_WS";
-            tick.timestamp_ms = now_ms;
+            const double ltt = extract_num(json_str, "ltt");
+            tick.timestamp_ms = (std::isfinite(ltt) && ltt > 0.0 && ltt < 1e16)
+                ? static_cast<uint64_t>(ltt) : 0;
             tick.received_timestamp_ms = now_ms;
             tick.is_real_data = true;
             tick.ltp = ltp;
-            tick.bid_price = ltp;
-            tick.ask_price = ltp;
+            // LTP-only observations are useful context, not an executable two-sided book.
+            tick.bid_price = 0.0;
+            tick.ask_price = 0.0;
             tick.instrument_key = instrument_key;
             tick.symbol = instrument_key;
             out_ticks.push_back(tick);
@@ -153,7 +157,8 @@ private:
         }
     }
 
-    // message Quote { int32 bq = 1; double bp = 2; int32 bno = 3; int32 aq = 4; double ap = 5; int32 ano = 6; }
+    // Official v3 Quote: bidQ=1, bidP=2, askQ=3, askP=4.
+    // The connection authorizes /v3; decoding the old v2 layout loses ask depth.
     static void parse_quote(const uint8_t* ptr, const uint8_t* end, double& bp, double& ap, int32_t& bq, int32_t& aq) {
         while (ptr < end) {
             uint64_t tag = 0;
@@ -167,10 +172,10 @@ private:
                 if (ptr + 8 > end) break;
                 std::memcpy(&bp, ptr, 8);
                 ptr += 8;
-            } else if (fn == 4 && wt == 0) {
+            } else if (fn == 3 && wt == 0) {
                 uint64_t v = 0; if (!read_varint(ptr, end, v)) break;
                 aq = static_cast<int32_t>(v);
-            } else if (fn == 5 && wt == 1) {
+            } else if (fn == 4 && wt == 1) {
                 if (ptr + 8 > end) break;
                 std::memcpy(&ap, ptr, 8);
                 ptr += 8;
@@ -220,7 +225,7 @@ private:
         }
     }
 
-    // message MarketFullFeed { LTPC ltpc = 1; MarketLevel marketLevel = 2; OptionGreeks optionGreeks = 3; MarketOHLC marketOHLC = 4; ExtendedFeedDetails eFeedDetails = 5; }
+    // v3 MarketFullFeed: LTPC=1, MarketLevel=2, vtt=6, oi=7.
     static void parse_market_full_feed(const uint8_t* ptr, const uint8_t* end, double& ltp, int64_t& ltt, double& cp, double& bp, double& ap, int32_t& bq, int32_t& aq, int64_t& vtt, double& oi) {
         while (ptr < end) {
             uint64_t tag = 0;
@@ -237,11 +242,11 @@ private:
                 if (!read_varint(ptr, end, sub_len) || ptr + sub_len > end) break;
                 parse_market_level(ptr, ptr + sub_len, bp, ap, bq, aq);
                 ptr += sub_len;
-            } else if (fn == 5 && wt == 2) {
-                uint64_t sub_len = 0;
-                if (!read_varint(ptr, end, sub_len) || ptr + sub_len > end) break;
-                parse_extended_feed_details(ptr, ptr + sub_len, vtt, oi);
-                ptr += sub_len;
+            } else if (fn == 6 && wt == 0) {
+                uint64_t value=0;if(!read_varint(ptr,end,value))break;vtt=static_cast<int64_t>(value);
+            } else if (fn == 7 && wt == 1) {
+                if(end-ptr<8)break;
+                std::memcpy(&oi,ptr,8);ptr+=8;
             } else {
                 if (!skip_field(ptr, end, wt)) break;
             }
@@ -295,7 +300,7 @@ private:
         }
     }
 
-    // message OptionChain { LTPC ltpc = 1; Quote bidAskQuote = 2; OptionGreeks optionGreeks = 3; ExtendedFeedDetails eFeedDetails = 4; }
+    // v3 FirstLevelWithGreeks: LTPC=1, Quote=2, vtt=4, oi=5.
     static void parse_option_chain(const uint8_t* ptr, const uint8_t* end, double& ltp, int64_t& ltt, double& cp, double& bp, double& ap, int32_t& bq, int32_t& aq, int64_t& vtt, double& oi) {
         while (ptr < end) {
             uint64_t tag = 0;
@@ -312,11 +317,11 @@ private:
                 if (!read_varint(ptr, end, sub_len) || ptr + sub_len > end) break;
                 parse_quote(ptr, ptr + sub_len, bp, ap, bq, aq);
                 ptr += sub_len;
-            } else if (fn == 4 && wt == 2) {
-                uint64_t sub_len = 0;
-                if (!read_varint(ptr, end, sub_len) || ptr + sub_len > end) break;
-                parse_extended_feed_details(ptr, ptr + sub_len, vtt, oi);
-                ptr += sub_len;
+            } else if (fn == 4 && wt == 0) {
+                uint64_t value=0;if(!read_varint(ptr,end,value))break;vtt=static_cast<int64_t>(value);
+            } else if (fn == 5 && wt == 1) {
+                if(end-ptr<8)break;
+                std::memcpy(&oi,ptr,8);ptr+=8;
             } else {
                 if (!skip_field(ptr, end, wt)) break;
             }
@@ -351,7 +356,8 @@ private:
         }
     }
 
-    // message FeedResponse { Type type = 1; map<string, Feed> feeds = 2; }
+    // v3 FeedResponse: feeds=2, currentTs=3. Provider frame time is a SOURCE
+    // observation time (not our receive time); ltt is last TRADE time, not book time.
     static bool decode_binary_stream(const uint8_t* data, size_t len, uint64_t now_ms, std::vector<CanonicalOptionTick>& out_ticks) {
         if (!data || len < 4) return false;
 
@@ -359,6 +365,8 @@ private:
         const uint8_t* end = data + len;
 
         bool found_any = false;
+        uint64_t current_ts=0;
+        const auto first_output=out_ticks.size();
 
         while (ptr < end) {
             uint64_t tag = 0;
@@ -417,24 +425,28 @@ private:
                     tick.instrument_key = inst_key;
                     tick.symbol = inst_key;
                     tick.ltp = ltp;
-                    tick.volume = static_cast<int>(vtt);
-                    tick.open_interest = static_cast<int>(oi);
+                    tick.volume = vtt>=0 && vtt<=2147483647LL?static_cast<int>(vtt):0;
+                    tick.open_interest = std::isfinite(oi) && oi>=0 && oi<=2147483647.0?static_cast<int>(oi):0;
                     tick.bid_qty = bq;
                     tick.ask_qty = aq;
-                    tick.bid_price = (bp > 0.0) ? bp : ltp;
-                    tick.ask_price = (ap > 0.0) ? ap : ltp;
-                    tick.timestamp_ms = (ltt > 0) ? static_cast<uint64_t>(ltt) : now_ms;
+                    tick.bid_price = bp;
+                    tick.ask_price = ap;
+                    tick.timestamp_ms = (ltt > 0) ? static_cast<uint64_t>(ltt) : 0;
                     tick.received_timestamp_ms = now_ms;
                     tick.is_real_data = true;
 
                     out_ticks.push_back(tick);
                     found_any = true;
                 }
+            } else if(fn==3 && wt==0) {
+                if(!read_varint(ptr,end,current_ts))break;
+                if(current_ts>253402300799000ULL)current_ts=0;
             } else {
                 if (!skip_field(ptr, end, wt)) break;
             }
         }
 
+        if(current_ts)for(auto i=first_output;i<out_ticks.size();++i)out_ticks[i].timestamp_ms=current_ts;
         return found_any;
     }
 };

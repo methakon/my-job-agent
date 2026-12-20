@@ -21,6 +21,7 @@ struct MicrostructureFeatures {
     double gamma_flip_level = 0.0;
     double max_pain_strike = 0.0;
     uint64_t latency_micros = 0;
+    bool ofi_available = false;
 };
 
 struct OrderBookHeatmapLevel {

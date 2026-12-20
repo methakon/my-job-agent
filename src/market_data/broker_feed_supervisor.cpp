@@ -6,6 +6,7 @@
 #include "common/crypto_util.hpp"
 #include <iostream>
 #include <chrono>
+#include <algorithm>
 
 BrokerFeedSupervisor::BrokerFeedSupervisor(std::shared_ptr<RoadmapDbClient> db_client,
                                            OptionTickReceiver& receiver,
@@ -16,6 +17,15 @@ BrokerFeedSupervisor::BrokerFeedSupervisor(std::shared_ptr<RoadmapDbClient> db_c
 
 BrokerFeedSupervisor::~BrokerFeedSupervisor() {
     stop();
+}
+
+void BrokerFeedSupervisor::set_upstox_symbols(std::vector<std::string> symbols) {
+    std::sort(symbols.begin(),symbols.end());
+    symbols.erase(std::unique(symbols.begin(),symbols.end()),symbols.end());
+    std::lock_guard<std::mutex> lock(symbols_mutex_);
+    auto current=default_symbols_;std::sort(current.begin(),current.end());
+    if(current==symbols)return;
+    default_symbols_=std::move(symbols);++symbols_revision_;
 }
 
 void BrokerFeedSupervisor::start() {
@@ -78,7 +88,7 @@ SupervisorStatus BrokerFeedSupervisor::get_status() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
     SupervisorStatus s;
     s.active_provider = active_provider_name_;
-    s.is_connected = active_client_ && active_client_->is_connected();
+    s.is_connected = feed_connected_.load();
     s.total_ticks_received = total_ticks_;
     s.last_tick_timestamp_ms = last_tick_ts_;
     s.last_error = last_error_;
@@ -230,6 +240,12 @@ void BrokerFeedSupervisor::evaluate_and_connect() {
         return;
     }
 
+    if(chosen_provider!="upstox") {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        last_error_="AUTHORITATIVE_FYERS_CONTRACT_MAPPING_UNAVAILABLE";
+        return; // Never send Upstox contract keys to FYERS.
+    }
+
     // Compute token hash to detect rotations
     auto hash_bytes = crypto_util::Sha256::hash(creds.access_token);
     std::string token_hash;
@@ -239,10 +255,14 @@ void BrokerFeedSupervisor::evaluate_and_connect() {
         token_hash += buf;
     }
 
+    std::vector<std::string> requested;
+    uint64_t requested_revision;
+    {std::lock_guard<std::mutex> lock(symbols_mutex_);requested=default_symbols_;requested_revision=symbols_revision_.load();}
     bool need_new_client = (!active_client_) ||
                            (active_provider_name_ != chosen_provider) ||
                            (active_token_hash_ != token_hash) ||
-                           (!active_client_->is_connected());
+                           (!active_client_->is_connected()) ||
+                           connected_symbols_revision_!=requested_revision;
 
     if (!need_new_client) {
         return;
@@ -254,6 +274,7 @@ void BrokerFeedSupervisor::evaluate_and_connect() {
     if (active_client_) {
         active_client_->disconnect();
         active_client_.reset();
+        feed_connected_=false;
     }
 
     std::unique_ptr<IBrokerWebSocketClient> new_client;
@@ -275,10 +296,16 @@ void BrokerFeedSupervisor::evaluate_and_connect() {
 
     bool connected = new_client->connect(creds);
     if (connected) {
-        new_client->subscribe(default_symbols_);
+        if(!new_client->subscribe(requested)) {
+            new_client->disconnect();
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            last_error_="AUTHORITATIVE_SUBSCRIPTION_FAILED";return;
+        }
         active_client_ = std::move(new_client);
-        active_provider_name_ = chosen_provider;
+        {std::lock_guard<std::mutex> lock(status_mutex_);active_provider_name_ = chosen_provider;}
         active_token_hash_ = token_hash;
+        connected_symbols_revision_=requested_revision;
+        feed_connected_=true;
         should_reconnect_ = false;
 
         std::lock_guard<std::mutex> lock(status_mutex_);
@@ -293,8 +320,7 @@ void BrokerFeedSupervisor::evaluate_and_connect() {
 }
 
 void BrokerFeedSupervisor::handle_tick(const CanonicalOptionTick& tick) {
-    // Confirmed fresh tick resets fail count for the active provider
-    fail_counts_[active_provider_name_] = 0;
+    // Failure counters are supervisor-owned, never mutated on callback threads.
 
     // 1. Instant RAM ingestion (0ms) into trading pipeline
     receiver_.ingest_tick(tick);
@@ -318,9 +344,7 @@ void BrokerFeedSupervisor::handle_tick(const CanonicalOptionTick& tick) {
 
 void BrokerFeedSupervisor::handle_disconnect(const std::string& reason) {
     std::cerr << "⚠️ [BrokerFeedSupervisor] Active connection disconnected (" << reason << "). Triggering reconnect.\n";
-    if (!active_provider_name_.empty()) {
-        fail_counts_[active_provider_name_]++;
-    }
+    feed_connected_=false;
     should_reconnect_ = true;
 }
 

@@ -14,6 +14,7 @@
 #include "engine/daily_pnl_emailer.hpp"
 #include "engine/post_session_analyzer.hpp"
 #include "engine/pre_market_readiness_analyzer.hpp"
+#include "engine/native_paper_engine.hpp"
 #include "market_data/broker_feed_supervisor.hpp"
 #include <iostream>
 #include <sstream>
@@ -52,6 +53,117 @@ int main(int argc, char* argv[]) {
 
     // Load environment configuration from .env file
     EnvLoader::load(".env");
+
+    // Standalone Offline Self-Learning -> Paper Trading Replay Demo (no DB or broker keys required)
+    if (argc > 1 && (std::string(argv[1]) == "--demo-replay" || std::string(argv[1]) == "--offline-learn-demo")) {
+        using namespace native_trading;
+        struct DemoStore final : PaperStore {
+            PaperAccount acct{true, true, "PAPER", 100000.0, 0.0, 0.0};
+            std::vector<PaperPosition> open_pos;
+            std::vector<HistoricalReturn> closed;
+            int total_opens = 0, total_closes = 0;
+            PaperAccount account() override { return acct; }
+            std::vector<PaperPosition> positions(bool& known) override { known = true; return open_pos; }
+            std::vector<HistoricalReturn> history(const std::string&, uint64_t asof, bool& known) override {
+                known = true;
+                std::vector<HistoricalReturn> out;
+                for (const auto& h : closed) if (h.observed_ms <= asof) out.push_back(h);
+                return out;
+            }
+            bool empirical_model_active(const std::string& ctx, uint64_t asof) override {
+                bool known = false;
+                const auto rows = history(ctx, asof, known);
+                if (!known || rows.size() < 6) return false;
+                const auto funds = paper_funds(acct);
+                if (!funds.known || funds.available <= 0) return false;
+                PaperFees fees;
+                PolicyInput p;
+                p.available_funds = funds.available; p.price = 100.0; p.exit_price = 100.0;
+                p.lot_size = 25; p.available_depth = 10000; p.asof_ms = asof;
+                p.account_known = true; p.quote_valid = true;
+                p.entry_fee_per_order = fees.fixed(); p.exit_fee_per_order = fees.fixed();
+                p.per_unit_entry_fee_rate = fees.unit_rate(true);
+                p.per_unit_exit_fee_rate = fees.unit_rate(false);
+                for (const auto& s : rows) p.history.push_back({s.observed_ms, s.gross_fraction * p.price, true});
+                return validate_empirical_model(p).activated;
+            }
+            bool journal(const std::string&, const std::string&, const std::string&,
+                         const std::string&, const std::string&, double) override { return true; }
+            bool open(const PaperEntry& e, std::string& why) override {
+                why = paper_entry_status(e, acct);
+                if (why != "ENTRY_READY") return false;
+                acct.committed += e.price * e.quantity + e.entry_cost + e.exit_reserve;
+                open_pos.push_back({e.id, e.instrument, e.underlying, e.quantity, e.price,
+                                    e.entry_cost, e.source_ms, e.context_key, e.exit_reserve});
+                ++total_opens;
+                why = "PAPER_FILLED";
+                return true;
+            }
+            bool close(const std::string& id, double bid, uint64_t, uint64_t asof, double fee, std::string& why) override {
+                auto it = std::find_if(open_pos.begin(), open_pos.end(), [&](const auto& p){ return p.id == id; });
+                if (it == open_pos.end()) return false;
+                const double pnl = it->quantity * (bid - it->entry_price) - it->entry_cost - fee;
+                acct.realised_net += pnl;
+                acct.committed -= it->quantity * it->entry_price + it->entry_cost + it->exit_reserve;
+                closed.push_back({asof, (bid - it->entry_price) / it->entry_price, true});
+                open_pos.erase(it);
+                ++total_closes;
+                why = "PAPER_CLOSED";
+                return true;
+            }
+        };
+        auto mk = [](const std::string& key, double px, uint64_t ts) {
+            CanonicalOptionTick t;
+            t.instrument_key = key; t.symbol = key; t.provenance = "DEMO_REPLAY";
+            t.is_real_data = true; t.ltp = px;
+            t.bid_price = px - 0.1; t.ask_price = px + 0.1;
+            t.bid_qty = 1000; t.ask_qty = 1000;
+            t.timestamp_ms = ts; t.received_timestamp_ms = ts;
+            return t;
+        };
+        uint64_t t0 = 1791955662000ULL;
+        Contract c{"NSE_FO|40716", "NIFTY-DEMO-CE", "NIFTY", "2099-01-01", "CE", 25000, 25, 5, "OPTION", t0, "upstox"};
+        DemoStore store;
+        NativePaperEngine engine(store);
+        auto feed_up = [&](uint64_t ts, double px) {
+            engine.process(mk("NSE_INDEX|Nifty 50", 25000.0, ts - 20), nullptr, {ts - 20, true, true});
+            engine.process(mk("NSE_INDEX|Nifty 50", 25002.0, ts - 10), nullptr, {ts - 10, true, true});
+            return engine.process(mk(c.provider_key, px, ts), &c, {ts, true, true});
+        };
+
+        std::cout << "\n[DemoReplay] Starting offline AI self-learning -> paper trading closed loop\n";
+        // Phase 1: Cold-start exploratory entry (1 lot = 25 qty)
+        auto r1 = feed_up(t0 + 100, 100.0);
+        std::cout << "  Phase 1 (Cold-Start): entries=" << r1.entries << " reason=" << r1.reason
+                  << " open_qty=" << (store.open_pos.empty() ? 0 : store.open_pos[0].quantity) << "\n";
+
+        // Phase 2: Two early losses -> immediate lockout -> 30m cooldown re-exploration
+        store.open_pos.clear(); store.acct.committed = 0;
+        store.closed = {{t0 + 200, -0.05, true}, {t0 + 300, -0.08, true}};
+        auto r2a = feed_up(t0 + 400, 100.0);
+        std::cout << "  Phase 2a (Immediate Post-Loss): entries=" << r2a.entries << " reason=" << r2a.reason << "\n";
+        auto r2b = feed_up(t0 + 300 + 1800000ULL + 100, 100.0);
+        std::cout << "  Phase 2b (After 30m Cooldown): entries=" << r2b.entries << " reason=" << r2b.reason
+                  << " open_qty=" << (store.open_pos.empty() ? 0 : store.open_pos[0].quantity) << "\n";
+
+        // Phase 3: Chronological walk-forward OOS validation activates empirical sizing
+        store.open_pos.clear(); store.acct.committed = 0;
+        uint64_t t3 = t0 + 2000000ULL;
+        store.closed = {
+            {t3 + 100, 0.18, true}, {t3 + 200, 0.22, true},
+            {t3 + 300, 0.15, true}, {t3 + 400, 0.25, true},
+            {t3 + 500, 0.20, false}, {t3 + 600, 0.24, false}
+        };
+        auto r3 = feed_up(t3 + 700, 100.0);
+        std::cout << "  Phase 3 (OOS Validated Empirical): entries=" << r3.entries << " reason=" << r3.reason
+                  << " open_qty=" << (store.open_pos.empty() ? 0 : store.open_pos[0].quantity)
+                  << " committed=" << store.acct.committed << "\n";
+        std::cout << "[DemoReplay] Summary: opens=" << store.total_opens
+                  << " available_funds=" << (store.acct.deposit + store.acct.realised_net - store.acct.committed)
+                  << "\n";
+        return (r1.entries == 1 && r2a.entries == 0 && r2b.entries == 1 && r3.entries == 1 &&
+                !store.open_pos.empty() && store.open_pos[0].quantity > 25) ? 0 : 1;
+    }
 
     // Optional Manual Operator CLI Trigger: Dispatch Test Daily P&L Email
     if (argc > 1 && (std::string(argv[1]) == "--test-email" || std::string(argv[1]) == "--send-test-summary-email")) {
